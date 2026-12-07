@@ -17,6 +17,8 @@
 package org.l2x6.cq.maven.prod;
 
 import eu.maveniverse.domtrip.Comment;
+import eu.maveniverse.domtrip.Document;
+import eu.maveniverse.domtrip.Editor;
 import eu.maveniverse.domtrip.Element;
 import java.io.File;
 import java.io.IOException;
@@ -29,6 +31,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.maven.artifact.versioning.ComparableVersion;
 import org.apache.maven.plugin.AbstractMojo;
@@ -72,6 +75,9 @@ import org.l2x6.pom.tuner.transform.Siblings;
 public class ProdInitMojo extends AbstractMojo {
 
     private static final String RHBAC_SNAPSHOT_SUFFIX = ".rhbac-SNAPSHOT";
+
+    /** The groupId of the Develocity Maven extensions */
+    private static final String DEVELOCITY_GROUP_ID = "com.gradle";
 
     /**
      * The basedir
@@ -611,6 +617,9 @@ public class ProdInitMojo extends AbstractMojo {
                                     .setVersion("${camel-community-version}"));
                 }).transform(buildParentItPomPath);
 
+        /* Develocity is a community-only concern - get rid of it */
+        removeDevelocity();
+
         /*
          * Copy certain files from the older product branch
          */
@@ -676,6 +685,53 @@ public class ProdInitMojo extends AbstractMojo {
                 Parent.setVersion(newVersion),
                 Modules.removeAll())
                 .transform(basedir.toPath().resolve("product/pom.xml"));
+    }
+
+    /**
+     * Removes the <a href="https://develocity.apache.org">Develocity</a> build scan setup from the source tree:
+     * all {@code com.gradle} extensions are removed from {@code .mvn/extensions.xml} and {@code .mvn/develocity.xml}
+     * is deleted. Develocity is an upstream-only service that the product branches must not talk to.
+     * <p>
+     * Both steps are no-ops if the respective files do not exist, so that this keeps working when the upstream
+     * removes Develocity on its own.
+     */
+    void removeDevelocity() {
+        final Path mvnDir = basedir.toPath().resolve(".mvn");
+
+        /* Remove the Develocity extensions from .mvn/extensions.xml */
+        final Path extensionsXmlPath = mvnDir.resolve("extensions.xml");
+        if (Files.isRegularFile(extensionsXmlPath)) {
+            final Editor editor = new Editor(Document.of(extensionsXmlPath));
+            final List<Element> develocityExtensions = editor.root()
+                    .childElements("extension")
+                    .filter(extension -> extension.childElement("groupId")
+                            .map(Element::textContentTrimmed)
+                            .filter(DEVELOCITY_GROUP_ID::equals)
+                            .isPresent())
+                    .collect(Collectors.toList());
+            if (!develocityExtensions.isEmpty()) {
+                develocityExtensions.forEach(extension -> {
+                    getLog().info("Removing from .mvn/extensions.xml: " + DEVELOCITY_GROUP_ID + ":"
+                            + extension.childElement("artifactId").map(Element::textContentTrimmed).orElse("?"));
+                    editor.removeElement(extension);
+                });
+                try {
+                    Files.writeString(extensionsXmlPath, editor.toXml(), charset);
+                } catch (IOException e) {
+                    throw new RuntimeException("Could not write " + extensionsXmlPath, e);
+                }
+            }
+        }
+
+        /* Remove .mvn/develocity.xml */
+        final Path develocityXmlPath = mvnDir.resolve("develocity.xml");
+        try {
+            if (Files.deleteIfExists(develocityXmlPath)) {
+                getLog().info("Removing .mvn/develocity.xml");
+            }
+        } catch (IOException e) {
+            throw new RuntimeException("Could not delete " + develocityXmlPath, e);
+        }
     }
 
     static void addProperty(
